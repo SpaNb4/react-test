@@ -77,6 +77,7 @@ jobs:
           name: module-build
           path: dist/
           if-no-files-found: error
+          overwrite: true
 
   publish:
     needs: build
@@ -137,6 +138,55 @@ jobs:
             git push origin HEAD:refs/heads/pages-builds
           fi
       - uses: actions/upload-pages-artifact@v4
+        id: pages-artifact
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: publication/site
-      - uses: actions/deploy-pages@v4
+      - name: Deploy and wait for GitHub Pages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pages-artifact.outputs.artifact_id }}
+        run: |
+          # workflow_run uses the default branch SHA, which can be shared by different builds.
+          build_version=$(printf 'pages-artifact:%s' "$ARTIFACT_ID" | git hash-object --stdin)
+          deployments="repos/$GITHUB_REPOSITORY/pages/deployments"
+          oidc_token=$(curl --fail --silent --show-error --max-time 30 \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq --exit-status --raw-output '.value')
+          printf '::add-mask::%s\n' "$oidc_token"
+
+          deployment_id=$(OIDC_TOKEN="$oidc_token" jq --null-input \
+            --argjson artifact_id "$ARTIFACT_ID" --arg version "$build_version" \
+            '{artifact_id: $artifact_id, pages_build_version: $version, oidc_token: env.OIDC_TOKEN}' \
+            | timeout 30s gh api --method POST "$deployments" --input - --jq '.id // empty')
+          if [[ -z "$deployment_id" ]]; then
+            echo '::error::GitHub Pages returned no deployment ID.'
+            exit 1
+          fi
+          echo "Pages deployment $deployment_id uses version $build_version from artifact $ARTIFACT_ID."
+
+          deployment="$deployments/$deployment_id"
+          trap 'timeout 30s gh api --method POST "$deployment/cancel" >/dev/null || true' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          deadline=$((SECONDS + 600))
+          while (( SECONDS < deadline )); do
+            if status=$(timeout 30s gh api "$deployment" --jq '.status'); then
+              case "$status" in
+                succeed)
+                  trap - EXIT
+                  echo 'GitHub Pages deployment succeeded.'
+                  exit 0
+                  ;;
+                deployment_failed|deployment_perms_error|deployment_content_failed|deployment_cancelled|deployment_lost)
+                  trap - EXIT
+                  echo "::error::GitHub Pages deployment finished with status: $status"
+                  exit 1
+                  ;;
+              esac
+            fi
+            sleep 10
+          done
+          echo '::error::GitHub Pages did not report a final status within 10 minutes.'
+          exit 1
