@@ -1,0 +1,142 @@
+name: Deploy course modules to Pages
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches:
+      - 'functional-components_*'
+      - 'routing_*'
+      - 'state-management_*'
+      - 'queries_*'
+      - 'advanced-hooks_*'
+      - 'forms_*'
+      - 'performance_*'
+
+# The deployment replaces the entire site, so serialize the read, update, and publish.
+concurrency:
+  group: course-pages
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      module: ${{ steps.module.outputs.name }}
+      url: ${{ steps.build.outputs.url }}
+    steps:
+      - name: Identify module
+        id: module
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          module="${BRANCH%%_*}"
+          case "$module" in
+            functional-components|routing|state-management|queries|advanced-hooks|forms|performance)
+              echo "name=$module" >> "$GITHUB_OUTPUT"
+              ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/configure-pages@v5
+        id: pages
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: pnpm install --frozen-lockfile
+      - name: Build module
+        id: build
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          MODULE: ${{ steps.module.outputs.name }}
+        run: |
+          pnpm build --base="${BASE_PATH%/}/$MODULE/"
+          test -f dist/index.html
+          if [[ -n "$(find dist ! -type d ! -type f -print -quit)" ]]; then
+            echo "The build must contain only regular files and directories."
+            exit 1
+          fi
+          echo "url=${BASE_URL%/}/$MODULE/" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-build
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ needs.build.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: publication
+      - uses: actions/download-artifact@v4
+        with:
+          name: module-build
+          path: incoming
+      - name: Update the saved module build
+        working-directory: publication
+        env:
+          MODULE: ${{ needs.build.outputs.module }}
+          CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # A missing ref is expected only on the first deployment.
+          if git ls-remote --exit-code origin refs/heads/pages-builds; then
+            git fetch --depth=1 origin refs/heads/pages-builds
+            git switch --detach FETCH_HEAD
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then
+              exit "$status"
+            fi
+            git switch --orphan pages-builds
+          fi
+
+          revision="revisions/$MODULE"
+          if [[ -f "$revision" ]] && (( $(cat "$revision") > CI_RUN_NUMBER )); then
+            echo "Keeping the newer saved build of $MODULE."
+            exit 0
+          fi
+          test -f ../incoming/index.html
+          mkdir -p site revisions
+          rm -rf -- "site/$MODULE"
+          mv -- ../incoming "site/$MODULE"
+          printf '%s\n' "$CI_RUN_NUMBER" > "$revision"
+          if [[ "$MODULE" == routing ]]; then
+            cp -- site/routing/index.html site/404.html
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --force -- site revisions
+          if ! git diff --cached --quiet; then
+            git commit -m "Save $MODULE build from $CI_SHA"
+            git push origin HEAD:refs/heads/pages-builds
+          fi
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: publication/site
+      - uses: actions/deploy-pages@v4
